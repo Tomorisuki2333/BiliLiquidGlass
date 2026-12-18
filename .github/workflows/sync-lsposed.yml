@@ -1,0 +1,585 @@
+# Sync a published release from this repository to the LSPosed module repo.
+# Requires Actions secret LSPOSED_SYNC_TOKEN: a PAT that can write Contents in
+# Xposed-Modules-Repo/io.github.tomorisuki2333.bililiquidglass.
+name: Sync release to LSPosed
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Source release tag to sync. Leave empty to use the latest release."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lsposed-sync-${{ github.event.release.tag_name || github.event.inputs.tag || 'latest' }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sync:
+    name: Sync to Xposed-Modules-Repo
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TARGET_REPO: Xposed-Modules-Repo/io.github.tomorisuki2333.bililiquidglass
+    steps:
+      - name: Require LSPOSED_SYNC_TOKEN
+        env:
+          LSPOSED_SYNC_TOKEN: ${{ secrets.LSPOSED_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${LSPOSED_SYNC_TOKEN//[[:space:]]/}" ]; then
+            echo "::error::Missing repository secret LSPOSED_SYNC_TOKEN. In this repository open Settings → Secrets and variables → Actions, create a secret named LSPOSED_SYNC_TOKEN, and set it to a personal access token that can write contents in ${TARGET_REPO}. Fine-grained token: only that repository, Contents = Read and write. Classic token: public_repo (or repo). Then re-run this workflow."
+            exit 1
+          fi
+
+      - name: Resolve source release
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$(printf '%s' "$INPUT_TAG" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            if [ -z "$TAG" ]; then
+              TAG="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+              echo "No tag input; using the latest release: $TAG"
+            fi
+          else
+            TAG="$RELEASE_TAG"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "::error::Could not determine which release to sync."
+            exit 1
+          fi
+          case "$TAG" in
+            -*)
+              echo "::error::Release tag must not start with '-'."
+              exit 1
+              ;;
+          esac
+          if printf '%s' "$TAG" | grep -q '[[:cntrl:]]'; then
+            echo "::error::Release tag is invalid."
+            exit 1
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName >/dev/null
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+          echo "Source release: $TAG"
+
+      - name: Checkout release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.source.outputs.tag }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install APK metadata tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          if ! sudo apt-get update || ! sudo apt-get install -y aapt; then
+            echo "::warning::Could not install aapt. versionCode and versionName will be read from app/build.gradle.kts, or the release tag with any leading v stripped."
+          fi
+
+      - name: Publish to the LSPosed module repository
+        env:
+          # Target writes use the module-repo token. Source reads use this
+          # workflow's GITHUB_TOKEN so a fine-grained PAT limited to the
+          # LSPosed repository can still download this repo's release.
+          GH_TOKEN: ${{ secrets.LSPOSED_SYNC_TOKEN }}
+          SOURCE_GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: "1"
+          SOURCE_REPO: ${{ github.repository }}
+          SOURCE_TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import time
+          import urllib.parse
+          from pathlib import Path
+
+          SOURCE_REPO = os.environ["SOURCE_REPO"]
+          TARGET_REPO = os.environ["TARGET_REPO"]
+          SOURCE_TAG = os.environ["SOURCE_TAG"]
+          SOURCE_GH_TOKEN = os.environ["SOURCE_GH_TOKEN"]
+          WORK = Path("lsposed-sync")
+          APK_DIR = WORK / "apks"
+          NOTES_PATH = WORK / "notes.md"
+
+          def log(message):
+              print(message, flush=True)
+
+          def fail(message):
+              print(f"::error::{message}", flush=True)
+              raise SystemExit(1)
+
+          def warn(message):
+              print(f"::warning::{message}", flush=True)
+
+          def run(args, check=True, env=None):
+              proc = subprocess.run(args, text=True, capture_output=True, env=env)
+              if check and proc.returncode != 0:
+                  sys.stderr.write(proc.stderr or "")
+                  sys.stderr.write(proc.stdout or "")
+                  raise SystemExit(proc.returncode)
+              return proc
+
+          def source_env():
+              env = os.environ.copy()
+              env["GH_TOKEN"] = SOURCE_GH_TOKEN
+              return env
+
+          def gh(*args, check=True, source=False):
+              return run(["gh", *args], check=check, env=source_env() if source else None)
+
+          def command_error(proc):
+              return ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+
+          def normalize_text(value):
+              return (value or "").replace("\r\n", "\n").strip()
+
+          def sha256_digest(path):
+              digest = hashlib.sha256()
+              with path.open("rb") as handle:
+                  for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              return "sha256:" + digest.hexdigest()
+
+          def load_source_release():
+              for attempt in range(1, 7):
+                  proc = gh(
+                      "release", "view", SOURCE_TAG,
+                      "--repo", SOURCE_REPO,
+                      "--json", "tagName,body,isPrerelease,assets",
+                      source=True,
+                  )
+                  meta = json.loads(proc.stdout)
+                  apks = [
+                      asset for asset in meta.get("assets") or []
+                      if asset["name"].lower().endswith(".apk")
+                  ]
+                  if apks:
+                      return meta, apks
+                  if attempt == 6:
+                      break
+                  log(f"No .apk assets on {SOURCE_TAG} yet (attempt {attempt}/6). Waiting 10s.")
+                  time.sleep(10)
+              fail(
+                  f"Source release {SOURCE_TAG} has no .apk assets. "
+                  "Attach the APK before publishing, or re-run Sync release to LSPosed "
+                  "with workflow_dispatch after the assets finish uploading."
+              )
+
+          def download_apks(assets):
+              APK_DIR.mkdir(parents=True, exist_ok=True)
+              paths = []
+              for asset in assets:
+                  name = asset["name"]
+                  if name != Path(name).name or name in ("", ".", ".."):
+                      fail(f"Refusing to download asset with an unsafe file name: {name}")
+                  dest = APK_DIR / name
+                  if any(char in name for char in "*?["):
+                      with dest.open("wb") as handle:
+                          proc = subprocess.run(
+                              ["gh", "api", asset["apiUrl"], "-H", "Accept: application/octet-stream"],
+                              stdout=handle,
+                              stderr=subprocess.PIPE,
+                              env=source_env(),
+                          )
+                      if proc.returncode != 0:
+                          err = proc.stderr.decode() if isinstance(proc.stderr, bytes) else (proc.stderr or "")
+                          sys.stderr.write(err)
+                          fail(f"Failed to download asset {name}.")
+                  else:
+                      gh(
+                          "release", "download", SOURCE_TAG,
+                          "--repo", SOURCE_REPO,
+                          "--dir", str(APK_DIR),
+                          "--clobber",
+                          "--pattern", name,
+                          source=True,
+                      )
+                  if not dest.is_file():
+                      fail(f"Downloaded asset {name} is missing on disk.")
+                  expected = asset.get("size")
+                  actual = dest.stat().st_size
+                  if expected and actual != expected:
+                      fail(f"Downloaded {name} is {actual} bytes; expected {expected}.")
+                  paths.append(dest)
+                  log(f"Downloaded {name} ({actual} bytes)")
+              return paths
+
+          def parse_badging(text):
+              code = re.search(r"versionCode='(\d+)'", text)
+              name = re.search(r"versionName='([^']+)'", text)
+              if code and name:
+                  return code.group(1), name.group(1)
+              return None
+
+          def read_one_apk(path):
+              for tool in ("aapt", "aapt2"):
+                  if shutil.which(tool) is None:
+                      continue
+                  proc = subprocess.run(
+                      [tool, "dump", "badging", str(path)],
+                      text=True,
+                      capture_output=True,
+                  )
+                  parsed = parse_badging((proc.stdout or "") + "\n" + (proc.stderr or ""))
+                  if parsed:
+                      return parsed, tool
+              if shutil.which("apkanalyzer") is None:
+                  return None
+              code = subprocess.run(
+                  ["apkanalyzer", "manifest", "version-code", str(path)],
+                  text=True,
+                  capture_output=True,
+              )
+              name = subprocess.run(
+                  ["apkanalyzer", "manifest", "version-name", str(path)],
+                  text=True,
+                  capture_output=True,
+              )
+              code_text = (code.stdout or "").strip()
+              name_text = (name.stdout or "").strip()
+              if code.returncode == 0 and name.returncode == 0 and code_text.isdigit() and name_text:
+                  return (code_text, name_text), "apkanalyzer"
+              return None
+
+          def version_from_apk(paths):
+              found = []
+              for path in paths:
+                  parsed = read_one_apk(path)
+                  if parsed:
+                      found.append((path.name, parsed[0], parsed[1]))
+              if not found:
+                  return None
+              versions = {item[1] for item in found}
+              if len(versions) > 1:
+                  chosen = max(found, key=lambda item: int(item[1][0]))
+                  detail = ", ".join(
+                      f"{name}={ver[0]}-{ver[1]} via {tool}" for name, ver, tool in found
+                  )
+                  warn(
+                      f"APK assets report different versions ({detail}). "
+                      f"Using {chosen[0]} ({chosen[1][0]}-{chosen[1][1]})."
+                  )
+                  return chosen[1], f"{chosen[2]}:{chosen[0]}"
+              apk_name, version, tool = found[0]
+              return version, f"{tool}:{apk_name}"
+
+          def extract_block(text, block_name):
+              match = re.search(rf"\b{re.escape(block_name)}\s*\{{", text)
+              if not match:
+                  return None
+              depth = 1
+              index = match.end()
+              start = index
+              while index < len(text) and depth:
+                  char = text[index]
+                  if char == "{":
+                      depth += 1
+                  elif char == "}":
+                      depth -= 1
+                  index += 1
+              return text[start:index - 1]
+
+          def version_from_gradle():
+              path = Path("app/build.gradle.kts")
+              if not path.is_file():
+                  return None
+              text = path.read_text(encoding="utf-8")
+              block = extract_block(text, "defaultConfig") or text
+              code = re.search(r"versionCode\s*=\s*(\d+)", block)
+              name = re.search(r"""versionName\s*=\s*(['"])(.+?)\1""", block)
+              if code and name:
+                  return code.group(1), name.group(2)
+              return None
+
+          def stripped_tag(tag):
+              return tag[1:] if tag[:1] in ("v", "V") else tag
+
+          def resolve_version(apk_paths):
+              code = name = None
+              origin = None
+              apk_version = version_from_apk(apk_paths)
+              if apk_version:
+                  (code, name), origin = apk_version
+                  log(f"Version from APK metadata ({origin}): versionCode={code} versionName={name}")
+              if code is None or name is None:
+                  gradle_version = version_from_gradle()
+                  if gradle_version:
+                      gradle_code, gradle_name = gradle_version
+                      log(
+                          "Version from app/build.gradle.kts: "
+                          f"versionCode={gradle_code} versionName={gradle_name}"
+                      )
+                      if code is None:
+                          code = gradle_code
+                      if name is None:
+                          name = gradle_name
+                      origin = "app/build.gradle.kts" if origin is None else f"{origin} + app/build.gradle.kts"
+              stripped = stripped_tag(SOURCE_TAG)
+              tag_match = re.fullmatch(r"(\d+)-(.+)", stripped)
+              if tag_match:
+                  if code is None:
+                      code = tag_match.group(1)
+                  if name is None:
+                      name = tag_match.group(2)
+              if code and name:
+                  if origin is None:
+                      origin = "release tag"
+                      warn(
+                          "Could not read versionCode/versionName from the APK or app/build.gradle.kts. "
+                          f"Using the release tag with any leading v stripped: {stripped}."
+                      )
+                  return f"{code}-{name}", name, origin
+              warn(
+                  "Could not read versionCode/versionName from the APK or app/build.gradle.kts. "
+                  f"Falling back to the release tag with any leading v stripped: {stripped}."
+              )
+              return stripped, name or stripped, "release tag"
+
+          def default_branch():
+              proc = gh(
+                  "repo", "view", TARGET_REPO,
+                  "--json", "defaultBranchRef",
+                  "--jq", ".defaultBranchRef.name",
+                  check=False,
+              )
+              branch = (proc.stdout or "").strip() if proc.returncode == 0 else ""
+              return branch or "main"
+
+          def existing_release(tag):
+              proc = gh(
+                  "release", "view", tag,
+                  "--repo", TARGET_REPO,
+                  "--json", "assets,body,isDraft,isPrerelease,name,tagName",
+                  check=False,
+              )
+              if proc.returncode == 0:
+                  return json.loads(proc.stdout)
+              error = command_error(proc).lower()
+              if "release not found" in error:
+                  return None
+              fail(
+                  f"Could not read releases in {TARGET_REPO}. "
+                  "LSPOSED_SYNC_TOKEN must be able to access that repository. "
+                  f"gh said: {command_error(proc)}"
+              )
+
+          def asset_matches(path, remote_asset):
+              if not remote_asset:
+                  return False
+              remote_digest = (remote_asset.get("digest") or "").lower()
+              if remote_digest:
+                  return remote_digest == sha256_digest(path).lower()
+              return remote_asset.get("size") == path.stat().st_size
+
+          def highest_version_code():
+              proc = gh(
+                  "release", "list",
+                  "--repo", TARGET_REPO,
+                  "--limit", "100",
+                  "--json", "tagName,isPrerelease",
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  warn("Could not list target releases; leaving GitHub's latest-release selection unchanged.")
+                  return None
+              highest = -1
+              for release in json.loads(proc.stdout or "[]"):
+                  if release.get("isPrerelease"):
+                      continue
+                  match = re.match(r"^(\d+)-", release.get("tagName") or "")
+                  if match:
+                      highest = max(highest, int(match.group(1)))
+              return highest
+
+          def latest_flag(version_code, prerelease):
+              if prerelease:
+                  return False
+              if version_code is None or not str(version_code).isdigit():
+                  return None
+              highest = highest_version_code()
+              if highest is None:
+                  return None
+              return int(version_code) >= highest
+
+          def notes_args(body):
+              NOTES_PATH.parent.mkdir(parents=True, exist_ok=True)
+              NOTES_PATH.write_text(body or "", encoding="utf-8")
+              if body:
+                  return ["--notes-file", str(NOTES_PATH)]
+              return ["--notes", ""]
+
+          def is_immutable(proc):
+              text = command_error(proc).lower()
+              return "immutable" in text or "cannot be modified" in text or "cannot modify" in text
+
+          def is_already_exists(proc):
+              return "already exists" in command_error(proc).lower()
+
+          def release_args(title, body, prerelease, latest):
+              args = [
+                  "--repo", TARGET_REPO,
+                  "--title", title,
+                  f"--prerelease={'true' if prerelease else 'false'}",
+                  *notes_args(body),
+              ]
+              if latest is not None:
+                  args.append(f"--latest={'true' if latest else 'false'}")
+              return args
+
+          def release_url(tag):
+              quoted = urllib.parse.quote(tag, safe="")
+              return f"https://github.com/{TARGET_REPO}/releases/tag/{quoted}"
+
+          def sync_assets(tag, paths, remote_assets):
+              by_name = {asset["name"]: asset for asset in remote_assets or []}
+              for path in paths:
+                  remote = by_name.get(path.name)
+                  if asset_matches(path, remote):
+                      log(f"Asset {path.name} already matches the target release.")
+                      continue
+                  if remote:
+                      log(f"Replacing {path.name} on the target release.")
+                      deleted = gh("api", "--method", "DELETE", remote["apiUrl"], check=False)
+                      if deleted.returncode != 0:
+                          if is_immutable(deleted):
+                              fail(
+                                  f"Release {tag} in {TARGET_REPO} is immutable, so {path.name} could not be replaced. "
+                                  "Publish a new versionCode instead of changing this release."
+                              )
+                          fail(f"Could not delete existing asset {path.name}: {command_error(deleted)}")
+                  uploaded = gh(
+                      "release", "upload", tag, str(path),
+                      "--repo", TARGET_REPO,
+                      check=False,
+                  )
+                  if uploaded.returncode != 0:
+                      fail(f"Could not upload {path.name}: {command_error(uploaded)}")
+                  log(f"Uploaded {path.name}")
+
+          def write_summary(target_tag, title, origin, result):
+              path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if not path:
+                  return
+              with open(path, "a", encoding="utf-8") as handle:
+                  handle.write("## LSPosed sync\n\n")
+                  handle.write(f"- Source release: `{SOURCE_TAG}`\n")
+                  handle.write(f"- Target release: [{target_tag}]({release_url(target_tag)}) (`{title}`)\n")
+                  handle.write(f"- Version source: {origin}\n")
+                  handle.write(f"- Result: {result}\n")
+
+          def edit_release(tag, title, body, prerelease, latest):
+              edit = gh(
+                  "release", "edit", tag,
+                  "--draft=false",
+                  *release_args(title, body, prerelease, latest),
+                  check=False,
+              )
+              if edit.returncode != 0 and latest is False:
+                  edit = gh(
+                      "release", "edit", tag,
+                      "--draft=false",
+                      *release_args(title, body, prerelease, None),
+                      check=False,
+                  )
+              return edit
+
+          def publish(target_tag, title, body, prerelease, version_code, paths):
+              latest = latest_flag(version_code, prerelease)
+              existing = existing_release(target_tag)
+              if existing is not None:
+                  remote_assets = existing.get("assets") or []
+                  by_name = {asset["name"]: asset for asset in remote_assets}
+                  metadata_same = (
+                      normalize_text(existing.get("name")) == normalize_text(title)
+                      and normalize_text(existing.get("body")) == normalize_text(body)
+                      and bool(existing.get("isPrerelease")) == prerelease
+                      and not existing.get("isDraft")
+                  )
+                  assets_same = all(asset_matches(path, by_name.get(path.name)) for path in paths)
+                  if metadata_same and assets_same:
+                      log(f"Release {target_tag} already matches the source release. Nothing to change.")
+                      return "already up to date"
+                  log(f"Release {target_tag} already exists. Updating it in place.")
+                  edit = edit_release(target_tag, title, body, prerelease, latest)
+                  if edit.returncode != 0:
+                      if is_immutable(edit) and assets_same:
+                          warn(
+                              f"Release {target_tag} is immutable and its APK assets already match. "
+                              "Left it unchanged."
+                          )
+                          return "left unchanged (immutable)"
+                      if is_immutable(edit):
+                          fail(
+                              f"Release {target_tag} in {TARGET_REPO} is immutable, so it cannot be updated. "
+                              "Publish a new versionCode instead of changing this release."
+                          )
+                      fail(f"Could not update release {target_tag}: {command_error(edit)}")
+                  sync_assets(target_tag, paths, remote_assets)
+                  return "updated"
+
+              log(f"Creating {TARGET_REPO} release {target_tag} ({title}).")
+              created = gh(
+                  "release", "create", target_tag,
+                  "--target", default_branch(),
+                  *release_args(title, body, prerelease, latest),
+                  *[str(path) for path in paths],
+                  check=False,
+              )
+              if created.returncode != 0 and is_already_exists(created):
+                  log("Target tag was created concurrently. Updating the existing release instead.")
+                  current = existing_release(target_tag) or {"assets": []}
+                  edit = edit_release(target_tag, title, body, prerelease, latest)
+                  if edit.returncode != 0:
+                      fail(f"Could not update release {target_tag}: {command_error(edit)}")
+                  sync_assets(target_tag, paths, current.get("assets") or [])
+                  return "updated"
+              if created.returncode != 0:
+                  fail(f"Could not create release {target_tag}: {command_error(created)}")
+              return "created"
+
+          def main():
+              meta, assets = load_source_release()
+              body = meta.get("body") or ""
+              prerelease = bool(meta.get("isPrerelease"))
+              paths = download_apks(assets)
+              target_tag, title, origin = resolve_version(paths)
+              if not target_tag or not title:
+                  fail("Resolved an empty LSPosed tag or title.")
+              match = re.fullmatch(r"(\d+)-(.+)", target_tag)
+              version_code = match.group(1) if match else None
+              log(f"LSPosed tag: {target_tag}")
+              log(f"LSPosed title: {title}")
+              result = publish(target_tag, title, body, prerelease, version_code, paths)
+              url = release_url(target_tag)
+              log(url)
+              print(f"::notice title=LSPosed sync::{result}: {url}")
+              write_summary(target_tag, title, origin, result)
+
+          main()
+          PY

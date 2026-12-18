@@ -284,7 +284,7 @@ internal class ComposeBarBackgroundSuppressor(
         if (!drawHooksInstalled.compareAndSet(false, true)) return
 
         val cl = androidComposeView.javaClass.classLoader ?: classLoader
-        val bgNodeHooked = installBackgroundNodeHook(cl)
+        val bgNodeHooked = installBackgroundNodeHook(androidComposeView, cl)
         val canvasDrawHooked = installCanvasDrawRectHook(androidComposeView, cl)
         xposed.log(
             Log.WARN,
@@ -293,7 +293,7 @@ internal class ComposeBarBackgroundSuppressor(
         )
     }
 
-    private fun installBackgroundNodeHook(classLoader: ClassLoader): Boolean {
+    private fun installBackgroundNodeHook(androidComposeView: View, classLoader: ClassLoader): Boolean {
         return try {
             val bgKtClass = HostReflection.findClassOrNull(
                 classLoader,
@@ -381,9 +381,18 @@ internal class ComposeBarBackgroundSuppressor(
                 runCatching { xposed.deoptimize(m) }
             }
             val scopeClasses = LinkedHashSet<Class<*>>()
+            // Discover LayoutNodeDrawScope dynamically via AndroidComposeView.getSharedDrawScope() / fields
+            // instead of hardcoding R8 names (e.g. wpy0 in 9.19 -> py11 in 9.24.0).
+            runCatching {
+                androidComposeView.javaClass.getMethod("getSharedDrawScope").returnType
+            }.getOrNull()?.let { rt ->
+                if (!rt.isPrimitive && rt != Any::class.java) scopeClasses.add(rt)
+            }
+            HostReflection.findFieldByType(androidComposeView.javaClass, contentDrawScopeClass)?.let { f ->
+                scopeClasses.add(f.type)
+                runCatching { f.get(androidComposeView)?.javaClass }.getOrNull()?.let { scopeClasses.add(it) }
+            }
             sampleNode.javaClass.classLoader?.let { cl ->
-                HostReflection.findClassOrNull(cl, "wpy0")?.let { scopeClasses.add(it) }
-                HostReflection.findClassOrNull(cl, "LayoutNodeDrawScope")?.let { scopeClasses.add(it) }
                 HostReflection.findClassOrNull(cl, "androidx.compose.ui.node.LayoutNodeDrawScope")?.let { scopeClasses.add(it) }
             }
             for (nm in sampleNode.javaClass.declaredMethods) {

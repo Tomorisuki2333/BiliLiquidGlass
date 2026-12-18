@@ -6,8 +6,10 @@ import io.github.tomorisuki2333.bililiquidglass.glass.LiquidGlassShaders
 import io.github.tomorisuki2333.bililiquidglass.hook.ComposeColorSuppressor
 import io.github.tomorisuki2333.bililiquidglass.hook.LegacyChromeRole
 import io.github.tomorisuki2333.bililiquidglass.hook.LegacyTabChromePolicy
+import io.github.tomorisuki2333.bililiquidglass.hook.TabHookMatchers
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -233,5 +235,116 @@ class GlassConfigAndGeometryTest {
         assertEquals(0, LiquidGlassGeometry.computeTargetSlotIndex(50f, 1000f, 5))
         assertEquals(2, LiquidGlassGeometry.computeTargetSlotIndex(500f, 1000f, 5))
         assertEquals(4, LiquidGlassGeometry.computeTargetSlotIndex(850f, 1000f, 5))
+    }
+
+    @Suppress("unused")
+    private class FakeTabHost924 {
+        fun q(index: Int, view: android.view.View) = Unit
+        fun r(tabs: List<Any>) = Unit
+        fun s() = Unit
+        fun setTabs(tabs: List<Any>) = Unit
+        fun t(garb: FakeGarb, force: Boolean) = Unit
+        fun v(index: Int) = Unit
+        fun w(view: android.view.View, index: Int, selected: Boolean) = Unit
+        fun x(index: Int, smooth: Boolean) = Unit
+        fun onAttachedToWindow() = Unit
+    }
+
+    private class FakeGarb
+
+    private class WindowAwareComposeView
+
+    @Suppress("unused")
+    private class FakeZugBinding {
+        @JvmField
+        val f: WindowAwareComposeView? = null
+    }
+
+    @Suppress("unused")
+    private open class FakeBaseComponent {
+        @JvmField
+        val d: FakeZugBinding? = null
+    }
+
+    private class FakeBottomTabComponent : FakeBaseComponent()
+
+    @Suppress("unused")
+    private class FakeBottomTabGarbUi(
+        val a: Long,
+        val b: Boolean,
+        val c: Long,
+        val d: Long,
+        val e: Boolean,
+        val f: String,
+        val g: List<String>,
+        val h: List<String>,
+        val i: Long,
+        val j: Long,
+        val k: Boolean,
+        val l: Boolean,
+        val m: Long,
+        val n: Long,
+        val o: Long,
+        val p: String,
+        val q: String
+    )
+
+    @Suppress("unused")
+    private class FakeTabItemShuffled(
+        @JvmField val zPublish: Boolean,
+        @JvmField val ySelected: Boolean,
+        @JvmField val xExtra: Boolean
+    ) {
+        override fun toString(): String =
+            "HomeBottomTabState(isSelected=$ySelected, isPublish=$zPublish, isRefreshHint=$xExtra)"
+    }
+
+    private interface FakeHomeAction
+
+    @Suppress("unused")
+    private class FakeHomeViewModel {
+        fun F1(action: FakeHomeAction) = Unit
+        fun ignoreRunnable(r: Runnable) = Unit
+    }
+
+    @Test
+    fun `structural TabHookMatchers resolve shifted 9_24_0 Legacy and Compose targets`() {
+        val methods = FakeTabHost924::class.java.declaredMethods
+        assertEquals(listOf("w"), methods.filter { TabHookMatchers.isLegacyUpdateTabStateMethod(it) }.map { it.name })
+        assertEquals(listOf("x"), methods.filter { TabHookMatchers.isLegacyProgrammaticSelectMethod(it) }.map { it.name })
+        assertEquals(listOf("q"), methods.filter { TabHookMatchers.isLegacyBindTabItemMethod(it) }.map { it.name })
+        assertEquals(
+            setOf("setTabs", "r"),
+            methods.filter { TabHookMatchers.isLegacyTabsListMethod(it) }.map { it.name }.toSet()
+        )
+        assertEquals(
+            setOf("s", "t"),
+            methods.filter { TabHookMatchers.isLegacyThemeUpdateMethod(it) }.map { it.name }.toSet()
+        )
+
+        val bindingField = TabHookMatchers.findComposeBindingField(FakeBottomTabComponent::class.java)
+        assertNotNull(bindingField)
+        assertEquals("d", bindingField!!.name)
+
+        assertTrue(
+            FakeBottomTabGarbUi::class.java.declaredConstructors.any {
+                TabHookMatchers.isBottomTabGarbUiConstructor(it)
+            }
+        )
+
+        val tabs = listOf(
+            FakeTabItemShuffled(zPublish = false, ySelected = false, xExtra = false),
+            FakeTabItemShuffled(zPublish = false, ySelected = false, xExtra = false),
+            FakeTabItemShuffled(zPublish = true, ySelected = false, xExtra = false),
+            FakeTabItemShuffled(zPublish = false, ySelected = false, xExtra = false),
+            FakeTabItemShuffled(zPublish = false, ySelected = true, xExtra = false)
+        )
+        assertEquals("ySelected", TabHookMatchers.resolveSelectedBooleanField(tabs)?.name)
+        assertEquals("zPublish", TabHookMatchers.resolvePublishBooleanField(tabs)?.name)
+
+        val dispatchMethods = FakeHomeViewModel::class.java.declaredMethods.filter {
+            TabHookMatchers.isHomeViewModelDispatchActionMethod(it)
+        }
+        assertEquals(listOf("F1"), dispatchMethods.map { it.name })
     }
 }

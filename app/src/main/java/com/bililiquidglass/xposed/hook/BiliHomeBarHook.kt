@@ -7,6 +7,7 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Parcelable
 import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
@@ -20,6 +21,7 @@ import io.github.tomorisuki2333.bililiquidglass.config.GlassConfig
 import io.github.tomorisuki2333.bililiquidglass.glass.LiquidGlassPillLayout
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Constructor
+import java.lang.reflect.Executable
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.util.Collections
@@ -43,6 +45,7 @@ internal class BiliHomeBarHook(
     private val composeSuppressor = ComposeBarBackgroundSuppressor(xposed)
     private val baselineBottomPaddings = Collections.synchronizedMap(WeakHashMap<View, Int>())
     private val wrappedBars = Collections.synchronizedMap(WeakHashMap<View, LiquidGlassPillLayout>())
+    private val composeVmPills = Collections.synchronizedMap(WeakHashMap<Any, LiquidGlassPillLayout>())
     private val watchedLegacyBars = Collections.newSetFromMap(
         Collections.synchronizedMap(WeakHashMap<View, Boolean>())
     )
@@ -50,13 +53,17 @@ internal class BiliHomeBarHook(
     private val styledPublishDrawables = Collections.synchronizedMap(WeakHashMap<View, Drawable>())
 
     private val composeHookInstalled = AtomicBoolean(false)
+    private val composeVmHookInstalled = AtomicBoolean(false)
     private val composePublishHookInstalled = AtomicBoolean(false)
     private val legacyHookInstalled = AtomicBoolean(false)
     private val legacyPublishHookInstalled = AtomicBoolean(false)
     private val loggedComposeWrapped = AtomicBoolean(false)
     private val loggedLegacyWrapped = AtomicBoolean(false)
 
-    // Cached reflective accessors for Compose HomeFrameViewModel bottom tab state & actions.
+    // Cached reflective accessors for Compose & Legacy bottom tab state & actions.
+    @Volatile
+    private var componentBindingField: Field? = null
+
     @Volatile
     private var bottomTabStateFlowField: Field? = null
 
@@ -74,6 +81,12 @@ internal class BiliHomeBarHook(
 
     @Volatile
     private var bottomTabClickActionCtor: Constructor<*>? = null
+
+    @Volatile
+    private var legacySelectTabMethod: Method? = null
+
+    @Volatile
+    private var legacyGetCurrentItemMethod: Method? = null
 
     fun install(classLoader: ClassLoader) {
         val cfg = configProvider()
@@ -168,6 +181,15 @@ internal class BiliHomeBarHook(
         pill.onTabDragSelectedListener = { slotIndex ->
             switchComposeTabByIndex(owner, tabHost, pill, slotIndex, classLoader)
         }
+        pill.onBarTapCompletedListener = {
+            if (!pill.isUserDragging) {
+                pill.post { syncComposeSelectionFromFragment(owner, pill) }
+                pill.postDelayed({ syncComposeSelectionFromFragment(owner, pill) }, 60L)
+            }
+        }
+        owner?.let { findHomeFrameViewModel(it) }?.let { vm ->
+            composeVmPills[vm] = pill
+        }
         if (tabHost is ViewGroup) {
             composeSuppressor.registerBottomBar(tabHost, pill, classLoader)
         }
@@ -258,27 +280,24 @@ internal class BiliHomeBarHook(
     }
 
     private fun resolvePublishBooleanField(tabItem: Any): Field? {
-        return try {
-            val fieldN = tabItem.javaClass.getDeclaredField("n")
-            if (fieldN.type == Boolean::class.javaPrimitiveType) {
-                fieldN.isAccessible = true
-                fieldN
-            } else {
-                null
+        return TabHookMatchers.resolvePublishBooleanField(listOf(tabItem))
+    }
+
+    private fun maybeLearnBottomTabClickActionCtor(action: Any?) {
+        if (action == null || bottomTabClickActionCtor != null) return
+        val str = runCatching { action.toString() }.getOrNull() ?: return
+        if (!str.startsWith("BottomTabClickAction(")) return
+        val ctor = runCatching {
+            action.javaClass.getDeclaredConstructor(Int::class.javaPrimitiveType).apply {
+                isAccessible = true
             }
-        } catch (_: NoSuchFieldException) {
-            null
-        }
+        }.getOrNull() ?: return
+        bottomTabClickActionCtor = ctor
     }
 
     private fun dispatchComposeTabSelect(vm: Any, slotIndex: Int, classLoader: ClassLoader): Boolean {
         val method = dispatchActionMethod ?: vm.javaClass.methods.firstOrNull { m ->
-            m.parameterCount == 1 &&
-                m.returnType == Void.TYPE &&
-                m.parameterTypes[0].isInterface &&
-                !m.parameterTypes[0].name.startsWith("java.") &&
-                !m.parameterTypes[0].name.startsWith("android.") &&
-                (m.name == "k1" || m.name.length <= 3)
+            TabHookMatchers.isHomeViewModelDispatchActionMethod(m)
         }?.also {
             it.isAccessible = true
             dispatchActionMethod = it
@@ -286,13 +305,15 @@ internal class BiliHomeBarHook(
 
         val actionInterface = method.parameterTypes[0]
         val ctor = bottomTabClickActionCtor ?: run {
-            val z7kClass = HostReflection.findClassOrNull(classLoader, "z7k")
-            if (z7kClass != null && actionInterface.isAssignableFrom(z7kClass)) {
-                runCatching {
-                    z7kClass.getDeclaredConstructor(Int::class.javaPrimitiveType).apply { isAccessible = true }
-                }.getOrNull()
-            } else {
-                null
+            listOf("t8l", "z7k").firstNotNullOfOrNull { candidateName ->
+                val cls = HostReflection.findClassOrNull(classLoader, candidateName)
+                if (cls != null && actionInterface.isAssignableFrom(cls)) {
+                    runCatching {
+                        cls.getDeclaredConstructor(Int::class.javaPrimitiveType).apply { isAccessible = true }
+                    }.getOrNull()
+                } else {
+                    null
+                }
             }
         }?.also {
             bottomTabClickActionCtor = it
@@ -300,6 +321,7 @@ internal class BiliHomeBarHook(
 
         val action = ctor.newInstance(slotIndex)
         if (!action.toString().contains("BottomTabClickAction(")) {
+            bottomTabClickActionCtor = null
             return false
         }
         method.invoke(vm, action)
@@ -307,19 +329,49 @@ internal class BiliHomeBarHook(
     }
 
     /**
-     * Hooks `mzo0.b(GarbInfo, int)` (a pure helper returning `BottomTabGarbUi`) so Compose's
-     * center `+` publish button renders with a frosted translucent Liquid Glass surface & pink `+`
-     * tint in both light and dark modes, without touching any `@Composable` UI slot tables.
+     * Styles Compose's center `+` publish button with a frosted translucent Liquid Glass surface &
+     * pink `+` tint in both light and dark modes by structurally discovering `BottomTabGarbUi`
+     * (`a9l` in 9.24.0) from `BottomTabComponent`'s coroutine state machine and hooking its
+     * 17-parameter constructor (with factory-method fallback for older releases).
      */
     private fun installComposePublishGlassHook(classLoader: ClassLoader) {
         if (!composePublishHookInstalled.compareAndSet(false, true)) return
+
+        val garbUiCtor = findBottomTabGarbUiConstructor(classLoader)
+        if (garbUiCtor != null) {
+            garbUiCtor.isAccessible = true
+            deoptimizeSafe(garbUiCtor)
+            xposed.hook(garbUiCtor).intercept { chain ->
+                if (!configProvider().enabled) return@intercept chain.proceed()
+                val args = chain.getArgs()
+                if (args.size != 17) return@intercept chain.proceed()
+                val textColorLong = (args[8] as? Long) ?: 0L
+                val textArgb = (textColorLong ushr 32).toInt()
+                val isDarkBar = !GlassConfig.isColorDark(textArgb)
+                val newArgs = args.toTypedArray()
+                newArgs[12] = packComposeColor(if (isDarkBar) 0x6E3E4452 else 0xA8FFFFFF.toInt())
+                newArgs[13] = packComposeColor(if (isDarkBar) 0x3E1E222B else 0x5CEBF0F7)
+                newArgs[14] = packComposeColor(if (isDarkBar) 0xFFFF80A6.toInt() else 0xFFFB7299.toInt())
+                newArgs[15] = ""
+                newArgs[16] = ""
+                chain.proceed(newArgs)
+            }
+            xposed.log(
+                Log.WARN,
+                tag,
+                "Hooked Compose BottomTabGarbUi constructor: ${garbUiCtor.declaringClass.name}"
+            )
+            return
+        }
 
         val garbInfoClass = HostReflection.findClassOrNull(
             classLoader,
             "com.bilibili.compose.theme.GarbInfo"
         ) ?: return
-        val mzo0Class = HostReflection.findClassOrNull(classLoader, "mzo0") ?: return
-        val builderMethod = mzo0Class.declaredMethods.firstOrNull { m ->
+        val factoryClass = listOf("b9l", "mzo0").firstNotNullOfOrNull { name ->
+            HostReflection.findClassOrNull(classLoader, name)
+        } ?: return
+        val builderMethod = factoryClass.declaredMethods.firstOrNull { m ->
             val p = m.parameterTypes
             p.size == 2 &&
                 p[0] == garbInfoClass &&
@@ -328,6 +380,7 @@ internal class BiliHomeBarHook(
         } ?: return
 
         builderMethod.isAccessible = true
+        deoptimizeSafe(builderMethod)
         xposed.hook(builderMethod).intercept { chain ->
             val result = chain.proceed() ?: return@intercept null
             if (!configProvider().enabled) return@intercept result
@@ -337,10 +390,35 @@ internal class BiliHomeBarHook(
         }
     }
 
+    private fun findBottomTabGarbUiConstructor(classLoader: ClassLoader): Constructor<*>? {
+        val holderCandidates = listOf(
+            "tv.danmaku.bili.home.components.bottomtab.BottomTabComponent\$BottomTabContainer\$1\$2\$1",
+            "tv.danmaku.bili.home.components.bottomtab.BottomTabComponent\$BottomTabContainer\$1\$1\$1",
+            "tv.danmaku.bili.home.components.bottomtab.BottomTabComponent\$BottomTabContainer\$1\$3\$1",
+            "tv.danmaku.bili.home.components.bottomtab.BottomTabComponent\$BottomTabContainer\$2\$1"
+        )
+        for (holderName in holderCandidates) {
+            val holder = HostReflection.findClassOrNull(classLoader, holderName) ?: continue
+            for (f in holder.declaredFields) {
+                val ft = f.type
+                if (ft.isPrimitive || ft.name.startsWith("java.") || ft.name.startsWith("kotlin.")) continue
+                val ctor = ft.declaredConstructors.firstOrNull {
+                    TabHookMatchers.isBottomTabGarbUiConstructor(it)
+                }
+                if (ctor != null) return ctor
+            }
+        }
+        return null
+    }
+
+    private fun packComposeColor(argb: Int): Long = (argb.toLong() and 0xFFFFFFFFL) shl 32
+
     private fun rewriteBottomTabGarbUiForGlass(garbUi: Any): Any? {
         return try {
             val cls = garbUi.javaClass
-            val ctor = cls.declaredConstructors.firstOrNull { it.parameterCount == 17 } ?: return null
+            val ctor = cls.declaredConstructors.firstOrNull {
+                TabHookMatchers.isBottomTabGarbUiConstructor(it)
+            } ?: return null
             ctor.isAccessible = true
 
             fun fieldVal(name: String): Any? = cls.getDeclaredField(name).apply { isAccessible = true }.get(garbUi)
@@ -349,8 +427,6 @@ internal class BiliHomeBarHook(
             val textColorLong = fieldVal("i") as? Long ?: 0L
             val textArgb = (textColorLong ushr 32).toInt()
             val isDarkBar = !GlassConfig.isColorDark(textArgb)
-
-            fun packComposeColor(argb: Int): Long = (argb.toLong() and 0xFFFFFFFFL) shl 32
 
             val glassStart = packComposeColor(if (isDarkBar) 0x6E3E4452 else 0xA8FFFFFF.toInt())
             val glassEnd = packComposeColor(if (isDarkBar) 0x3E1E222B else 0x5CEBF0F7)
@@ -381,6 +457,8 @@ internal class BiliHomeBarHook(
     }
 
     private fun installComposeTabStateHooks(classLoader: ClassLoader) {
+        installComposeViewModelHooks(classLoader)
+
         val bottomTabCompClass = HostReflection.findClassOrNull(
             classLoader,
             "tv.danmaku.bili.home.components.bottomtab.BottomTabComponent"
@@ -397,6 +475,7 @@ internal class BiliHomeBarHook(
         }
         if (composableMethod != null) {
             composableMethod.isAccessible = true
+            deoptimizeSafe(composableMethod)
             xposed.hook(composableMethod).intercept { chain ->
                 val res = chain.proceed()
                 val component = chain.thisObject
@@ -407,7 +486,7 @@ internal class BiliHomeBarHook(
             }
         }
 
-        // Lifecycle fallback (aie.onViewCreated(Bundle) / BottomTabComponent.m(Bundle)) in case
+        // Lifecycle fallback (e4f.m(Bundle) / aie.onViewCreated(Bundle)) in case
         // BaseHomeFrameFragment.onViewCreated was skipped or inlined by ART.
         val bundleLifecycleMethod = bottomTabCompClass.declaredMethods.firstOrNull { method ->
             val p = method.parameterTypes
@@ -432,11 +511,99 @@ internal class BiliHomeBarHook(
         }
     }
 
+    private fun installComposeViewModelHooks(classLoader: ClassLoader) {
+        if (!composeVmHookInstalled.compareAndSet(false, true)) return
+        val vmClass = HostReflection.findClassOrNull(
+            classLoader,
+            "tv.danmaku.bili.khome.vm.HomeFrameViewModel"
+        ) ?: return
+
+        var coroutineHooked = false
+        val dispatchCoroutineClass = HostReflection.findClassOrNull(
+            classLoader,
+            "tv.danmaku.bili.khome.vm.HomeFrameViewModel\$dispatchAction\$1"
+        )
+        if (dispatchCoroutineClass != null) {
+            val invokeSuspend = HostReflection.findMethodExact(
+                dispatchCoroutineClass,
+                "invokeSuspend",
+                Any::class.java
+            )
+            val vmField = HostReflection.findFieldByType(dispatchCoroutineClass, vmClass)
+            val actionField = dispatchCoroutineClass.declaredFields.firstOrNull { f ->
+                f.type.isInterface &&
+                    !f.type.name.startsWith("java.") &&
+                    !f.type.name.startsWith("android.") &&
+                    !f.type.name.startsWith("kotlin.") &&
+                    !f.type.name.startsWith("kotlinx.")
+            }?.apply { isAccessible = true }
+
+            if (invokeSuspend != null && vmField != null) {
+                deoptimizeSafe(invokeSuspend)
+                xposed.hook(invokeSuspend).intercept { chain ->
+                    val res = chain.proceed()
+                    val self = chain.thisObject
+                    if (self != null) {
+                        val action = runCatching { actionField?.get(self) }.getOrNull()
+                        maybeLearnBottomTabClickActionCtor(action)
+                        val vm = runCatching { vmField.get(self) }.getOrNull()
+                        if (vm != null) {
+                            syncComposeSelectionForViewModel(vm)
+                        }
+                    }
+                    res
+                }
+                coroutineHooked = true
+            }
+        }
+
+        val dispatchMethod = vmClass.declaredMethods.firstOrNull { m ->
+            TabHookMatchers.isHomeViewModelDispatchActionMethod(m)
+        }
+        if (dispatchMethod != null) {
+            dispatchMethod.isAccessible = true
+            dispatchActionMethod = dispatchMethod
+            deoptimizeSafe(dispatchMethod)
+            xposed.hook(dispatchMethod).intercept { chain ->
+                maybeLearnBottomTabClickActionCtor(chain.getArg(0))
+                val res = chain.proceed()
+                val vm = chain.thisObject
+                if (vm != null && !coroutineHooked) {
+                    syncComposeSelectionForViewModel(vm, delayedMs = 40L)
+                }
+                res
+            }
+        }
+
+        xposed.log(
+            Log.WARN,
+            tag,
+            "Compose VM hooks installed (dispatchCoroutine=$coroutineHooked, dispatchMethod=${dispatchMethod?.name})"
+        )
+    }
+
+    private fun syncComposeSelectionForViewModel(vm: Any, delayedMs: Long = 0L) {
+        val pill = composeVmPills[vm] ?: return
+        val task = Runnable {
+            if (!pill.isUserDragging) {
+                extractAndApplyTabState(vm, pill)
+            }
+        }
+        if (delayedMs > 0L) {
+            pill.postDelayed(task, delayedMs)
+        } else {
+            pill.post(task)
+        }
+    }
+
     private fun syncComposeSelectionFromFragment(fragment: Any?, pill: LiquidGlassPillLayout) {
         if (fragment == null) return
         try {
             val vm = findHomeFrameViewModel(fragment) ?: return
-            extractAndApplyTabState(vm, pill)
+            composeVmPills[vm] = pill
+            if (!pill.isUserDragging) {
+                extractAndApplyTabState(vm, pill)
+            }
         } catch (_: Throwable) {
         }
     }
@@ -449,8 +616,13 @@ internal class BiliHomeBarHook(
     )
 
     private fun resolveComponentBindingViews(component: Any): BindingViews {
-        val dField = findFieldWithChildAssignable(component.javaClass, "bag")
-        val binding = dField?.get(component) ?: return BindingViews(null, null, null, null)
+        val bindingField = componentBindingField?.takeIf {
+            it.declaringClass.isAssignableFrom(component.javaClass)
+        } ?: TabHookMatchers.findComposeBindingField(component.javaClass, component)?.also {
+            componentBindingField = it
+        }
+        val binding = bindingField?.let { runCatching { it.get(component) }.getOrNull() }
+            ?: return BindingViews(null, null, null, null)
         var barView: View? = null
         var coordinator: ViewGroup? = null
         var contentView: View? = null
@@ -483,23 +655,12 @@ internal class BiliHomeBarHook(
             val barView = resolveComponentBindingViews(component).barView
             val pill = barView?.let { wrappedBars[it] } ?: return
             val vm = findHomeFrameViewModel(component) ?: return
-            extractAndApplyTabState(vm, pill)
+            composeVmPills[vm] = pill
+            if (!pill.isUserDragging) {
+                extractAndApplyTabState(vm, pill)
+            }
         } catch (_: Throwable) {
         }
-    }
-
-    private fun findFieldWithChildAssignable(clazz: Class<*>, suffix: String): Field? {
-        var cur: Class<*>? = clazz
-        while (cur != null && cur != Any::class.java) {
-            for (f in cur.declaredFields) {
-                if (f.type.name == suffix || f.type.simpleName == suffix) {
-                    f.isAccessible = true
-                    return f
-                }
-            }
-            cur = cur.superclass
-        }
-        return null
     }
 
     private fun findHomeFrameViewModel(owner: Any): Any? {
@@ -550,7 +711,7 @@ internal class BiliHomeBarHook(
         val tabs = chain.second.get(container) as? List<*> ?: return null
         if (tabs.isEmpty()) return null
 
-        val selectedField = tabItemSelectedField ?: resolveSelectedBooleanField(tabs)?.also {
+        val selectedField = tabItemSelectedField ?: TabHookMatchers.resolveSelectedBooleanField(tabs)?.also {
             tabItemSelectedField = it
         }
 
@@ -564,7 +725,18 @@ internal class BiliHomeBarHook(
                 }
             }
         }
-        return tabs to selectedIndex.coerceAtLeast(0)
+        if (selectedIndex < 0) {
+            for (i in tabs.indices) {
+                val item = tabs[i] ?: continue
+                val str = runCatching { item.toString() }.getOrNull() ?: continue
+                if (str.contains("isSelected=true")) {
+                    selectedIndex = i
+                    break
+                }
+            }
+        }
+        if (selectedIndex < 0) return null
+        return tabs to selectedIndex
     }
 
     private fun resolveMainStateFlowField(
@@ -593,6 +765,7 @@ internal class BiliHomeBarHook(
     }
 
     private fun resolveTabsListChain(rootState: Any): Pair<Field, Field>? {
+        var fallbackCandidate: Pair<Field, Field>? = null
         for (f1 in rootState.javaClass.declaredFields) {
             if (f1.type.isPrimitive || f1.type == String::class.java) continue
             f1.isAccessible = true
@@ -602,45 +775,22 @@ internal class BiliHomeBarHook(
                 f2.isAccessible = true
                 val list = f2.get(sub) as? List<*> ?: continue
                 if (list.size in 2..8) {
-                    val sample = list.firstOrNull() ?: continue
+                    val sample = list.firstOrNull { it != null } ?: continue
+                    val sampleStr = runCatching { sample.toString() }.getOrNull()
+                    if (sampleStr != null && sampleStr.startsWith("HomeBottomTabState(")) {
+                        return f1 to f2
+                    }
                     val boolFields = sample.javaClass.declaredFields.count {
                         it.type == Boolean::class.javaPrimitiveType
                     }
-                    // Bottom tab items (i1o0) carry >= 3 boolean flags; top tabs (wno0) only carry 1.
-                    if (boolFields >= 3) {
-                        return f1 to f2
+                    // Bottom tab items (mlq0 / i1o0) carry >= 3 boolean flags; top tabs only carry 1.
+                    if (boolFields >= 3 && fallbackCandidate == null) {
+                        fallbackCandidate = f1 to f2
                     }
                 }
             }
         }
-        return null
-    }
-
-    private fun resolveSelectedBooleanField(tabs: List<*>): Field? {
-        val sample = tabs.firstOrNull() ?: return null
-        // Check well-known field 'e' first if its boolean distribution matches selection (exactly 1 true).
-        try {
-            val fieldE = sample.javaClass.getDeclaredField("e")
-            if (fieldE.type == Boolean::class.javaPrimitiveType) {
-                fieldE.isAccessible = true
-                val trueCount = tabs.count { it != null && fieldE.getBoolean(it) }
-                if (trueCount == 1) return fieldE
-            }
-        } catch (_: NoSuchFieldException) {
-        }
-
-        // General scan: look for a boolean field true on exactly 1 item and NOT the middle publish slot if >= 5 items.
-        val candidates = sample.javaClass.declaredFields.filter {
-            it.type == Boolean::class.javaPrimitiveType
-        }
-        for (f in candidates) {
-            f.isAccessible = true
-            val trueCount = tabs.count { it != null && f.getBoolean(it) }
-            if (trueCount == 1) {
-                return f
-            }
-        }
-        return null
+        return fallbackCandidate
     }
 
     private fun installLegacyHomeHooks(classLoader: ClassLoader): Boolean {
@@ -693,9 +843,7 @@ internal class BiliHomeBarHook(
         ) ?: return
 
         for (m in publishViewClass.declaredMethods) {
-            if ((m.name == "d" && m.parameterCount == 0) ||
-                (m.name == "f" && m.parameterCount == 3)
-            ) {
+            if (TabHookMatchers.isLegacyPublishHookMethod(m)) {
                 m.isAccessible = true
                 deoptimizeSafe(m)
                 xposed.hook(m).intercept { chain ->
@@ -745,6 +893,12 @@ internal class BiliHomeBarHook(
         pill.onTabDragSelectedListener = { slotIndex ->
             switchLegacyTabByIndex(tabHost, pill, slotIndex)
         }
+        pill.onBarTapCompletedListener = {
+            if (!pill.isUserDragging) {
+                syncLegacySelection(tabHost, pill)
+                pill.post { syncLegacySelection(tabHost, pill) }
+            }
+        }
         stripLegacyTabHostChrome(tabHost, pill, classLoader)
         ensureLegacyChromeWatcher(tabHost, pill, classLoader)
 
@@ -768,20 +922,36 @@ internal class BiliHomeBarHook(
             "com.bilibili.lib.homepage.widget.TabHost"
         ) ?: return
 
-        // TabHost.w(int index, boolean smooth) - programmatic selection
+        legacyGetCurrentItemMethod = HostReflection.findMethodExact(tabHostClass, "getCurrentItem")
+
+        // Deoptimize TabHost callers (click listener, setCurrentItem, setTabs, onRestoreInstanceState)
+        // so ART cannot AOT-inline `final` selection/update methods past our hooks.
+        deoptimizeSafe(HostReflection.findMethodExact(tabHostClass, "onRestoreInstanceState", Parcelable::class.java))
+        for (inner in tabHostClass.declaredClasses) {
+            if (View.OnClickListener::class.java.isAssignableFrom(inner)) {
+                deoptimizeSafe(HostReflection.findMethodExact(inner, "onClick", View::class.java))
+            }
+        }
+
+        val hookedUpdateNames = ArrayList<String>()
+        val hookedSelectNames = ArrayList<String>()
+        val hookedBindNames = ArrayList<String>()
+        val hookedListNames = ArrayList<String>()
+        val hookedThemeNames = ArrayList<String>()
+
+        // Public unobfuscated TabHost.setCurrentItem(int)
         HostReflection.findMethodExact(
             tabHostClass,
-            "w",
-            Int::class.javaPrimitiveType!!,
-            Boolean::class.javaPrimitiveType!!
-        )?.let { selectMethod ->
-            deoptimizeSafe(selectMethod)
-            xposed.hook(selectMethod).intercept { chain ->
+            "setCurrentItem",
+            Int::class.javaPrimitiveType!!
+        )?.let { setCurrentItemMethod ->
+            deoptimizeSafe(setCurrentItemMethod)
+            xposed.hook(setCurrentItemMethod).intercept { chain ->
                 val res = chain.proceed()
                 val tabHost = chain.thisObject as? View
                 val rawIdx = (chain.getArg(0) as? Int) ?: 0
                 val pill = tabHost?.let { wrappedBars[it] }
-                if (tabHost != null && pill != null) {
+                if (tabHost != null && pill != null && !pill.isUserDragging) {
                     val visibleIdx = resolveVisibleTabIndex(tabHost, rawIdx)
                     pill.updateSelection(visibleIdx, findLegacyTabCount(tabHost))
                     stripLegacyTabHostChrome(tabHost, pill, classLoader)
@@ -790,91 +960,114 @@ internal class BiliHomeBarHook(
             }
         }
 
-        // TabHost.v(View tabView, int index, boolean selected) - manual tab taps & programmatic sync
-        HostReflection.findMethodExact(
-            tabHostClass,
-            "v",
-            View::class.java,
-            Int::class.javaPrimitiveType!!,
-            Boolean::class.javaPrimitiveType!!
-        )?.let { updateTabStateMethod ->
-            deoptimizeSafe(updateTabStateMethod)
-            xposed.hook(updateTabStateMethod).intercept { chain ->
-                val res = chain.proceed()
-                val selected = (chain.getArg(2) as? Boolean) == true
-                if (selected) {
-                    val tabHost = chain.thisObject as? View
-                    val tabView = chain.getArg(0) as? View
-                    val rawIdx = (chain.getArg(1) as? Int) ?: 0
-                    val pill = tabHost?.let { wrappedBars[it] }
-                    if (tabHost != null && pill != null) {
-                        val visibleIdx = resolveVisibleTabIndex(tabHost, rawIdx, tabView)
-                        pill.updateSelection(visibleIdx, findLegacyTabCount(tabHost))
-                        pill.invalidateGlassBackdrop()
-                    }
-                }
-                res
-            }
-        }
-
-        // TabHost.p(int, View) - binds tab item views and applies TintFrameLayout foreground ripple
-        HostReflection.findMethodExact(
-            tabHostClass,
-            "p",
-            Int::class.javaPrimitiveType!!,
-            View::class.java
-        )?.let { bindItemMethod ->
-            xposed.hook(bindItemMethod).intercept { chain ->
-                val res = chain.proceed()
-                val tabHost = chain.thisObject as? View
-                val pill = tabHost?.let { wrappedBars[it] }
-                if (tabHost != null && pill != null) {
-                    clearTabItemRippleChrome(chain.getArg(1) as? View)
-                    stylePublishButtonsAsLiquidGlass(tabHost, pill.isNightTheme)
-                }
-                res
-            }
-        }
-
-        // TabHost.setTabs(List) and TabHost.q(List)
-        for (methodName in arrayOf("setTabs", "q")) {
-            HostReflection.findMethodExact(tabHostClass, methodName, List::class.java)?.let { m ->
-                xposed.hook(m).intercept { chain ->
-                    val res = chain.proceed()
-                    val tabHost = chain.thisObject as? View
-                    val list = chain.getArg(0) as? List<*>
-                    val pill = tabHost?.let { wrappedBars[it] }
-                    if (tabHost != null && pill != null) {
-                        val visibleCount = findLegacyTabCount(tabHost)
-                        if (visibleCount > 0 || (list != null && list.isNotEmpty())) {
-                            val count = if (visibleCount > 0) visibleCount else list!!.size
-                            pill.updateSelection(findLegacySelectedIndex(tabHost), count)
-                        }
-                        stripLegacyTabHostChrome(tabHost, pill, classLoader)
-                    }
-                    res
-                }
-            }
-        }
-
-        // Theme updates on TabHost (r() and s(Garb, boolean))
         for (m in tabHostClass.declaredMethods) {
-            if ((m.name == "r" && m.parameterCount == 0) ||
-                (m.name == "s" && m.parameterCount == 2 && m.parameterTypes[1] == Boolean::class.javaPrimitiveType)
-            ) {
-                m.isAccessible = true
-                deoptimizeSafe(m)
-                xposed.hook(m).intercept { chain ->
-                    val res = chain.proceed()
-                    val tabHost = chain.thisObject as? View
-                    val pill = tabHost?.let { wrappedBars[it] }
-                    if (tabHost != null && pill != null) {
-                        stripLegacyTabHostChrome(tabHost, pill, classLoader)
+            when {
+                // Programmatic selection: x(int, boolean) in 9.24.0 / w(int, boolean) in 9.19
+                TabHookMatchers.isLegacyProgrammaticSelectMethod(m) -> {
+                    m.isAccessible = true
+                    legacySelectTabMethod = m
+                    deoptimizeSafe(m)
+                    hookedSelectNames.add(m.name)
+                    xposed.hook(m).intercept { chain ->
+                        val res = chain.proceed()
+                        val tabHost = chain.thisObject as? View
+                        val rawIdx = (chain.getArg(0) as? Int) ?: 0
+                        val pill = tabHost?.let { wrappedBars[it] }
+                        if (tabHost != null && pill != null && !pill.isUserDragging) {
+                            val visibleIdx = resolveVisibleTabIndex(tabHost, rawIdx)
+                            pill.updateSelection(visibleIdx, findLegacyTabCount(tabHost))
+                            stripLegacyTabHostChrome(tabHost, pill, classLoader)
+                        }
+                        res
                     }
-                    res
+                }
+
+                // Manual tab tap & programmatic state sync: w(View, int, boolean) in 9.24.0 / v(...) in 9.19
+                TabHookMatchers.isLegacyUpdateTabStateMethod(m) -> {
+                    m.isAccessible = true
+                    deoptimizeSafe(m)
+                    hookedUpdateNames.add(m.name)
+                    xposed.hook(m).intercept { chain ->
+                        val res = chain.proceed()
+                        val selected = (chain.getArg(2) as? Boolean) == true
+                        if (selected) {
+                            val tabHost = chain.thisObject as? View
+                            val tabView = chain.getArg(0) as? View
+                            val rawIdx = (chain.getArg(1) as? Int) ?: 0
+                            val pill = tabHost?.let { wrappedBars[it] }
+                            if (tabHost != null && pill != null && !pill.isUserDragging) {
+                                val visibleIdx = resolveVisibleTabIndex(tabHost, rawIdx, tabView)
+                                pill.updateSelection(visibleIdx, findLegacyTabCount(tabHost))
+                                pill.invalidateGlassBackdrop()
+                            }
+                        }
+                        res
+                    }
+                }
+
+                // Tab item binding & foreground ripple: q(int, View) in 9.24.0 / p(int, View) in 9.19
+                TabHookMatchers.isLegacyBindTabItemMethod(m) -> {
+                    m.isAccessible = true
+                    deoptimizeSafe(m)
+                    hookedBindNames.add(m.name)
+                    xposed.hook(m).intercept { chain ->
+                        val res = chain.proceed()
+                        val tabHost = chain.thisObject as? View
+                        val pill = tabHost?.let { wrappedBars[it] }
+                        if (tabHost != null && pill != null) {
+                            clearTabItemRippleChrome(chain.getArg(1) as? View)
+                            stylePublishButtonsAsLiquidGlass(tabHost, pill.isNightTheme)
+                        }
+                        res
+                    }
+                }
+
+                // Tab list updates: setTabs(List) & r(List) in 9.24.0 / q(List) in 9.19
+                TabHookMatchers.isLegacyTabsListMethod(m) -> {
+                    m.isAccessible = true
+                    deoptimizeSafe(m)
+                    hookedListNames.add(m.name)
+                    xposed.hook(m).intercept { chain ->
+                        val res = chain.proceed()
+                        val tabHost = chain.thisObject as? View
+                        val list = chain.getArg(0) as? List<*>
+                        val pill = tabHost?.let { wrappedBars[it] }
+                        if (tabHost != null && pill != null) {
+                            val visibleCount = findLegacyTabCount(tabHost)
+                            if (!pill.isUserDragging && (visibleCount > 0 || (list != null && list.isNotEmpty()))) {
+                                val count = if (visibleCount > 0) visibleCount else list!!.size
+                                pill.updateSelection(findLegacySelectedIndex(tabHost), count)
+                            }
+                            stripLegacyTabHostChrome(tabHost, pill, classLoader)
+                        }
+                        res
+                    }
+                }
+
+                // Theme updates: s() & t(Garb, boolean) in 9.24.0 / r() & s(Garb, boolean) in 9.19
+                TabHookMatchers.isLegacyThemeUpdateMethod(m) -> {
+                    m.isAccessible = true
+                    deoptimizeSafe(m)
+                    hookedThemeNames.add(m.name)
+                    xposed.hook(m).intercept { chain ->
+                        val res = chain.proceed()
+                        val tabHost = chain.thisObject as? View
+                        val pill = tabHost?.let { wrappedBars[it] }
+                        if (tabHost != null && pill != null) {
+                            stripLegacyTabHostChrome(tabHost, pill, classLoader)
+                        }
+                        res
+                    }
                 }
             }
         }
+
+        xposed.log(
+            Log.WARN,
+            tag,
+            "Legacy TabHost hooks installed (select=$hookedSelectNames, updateState=$hookedUpdateNames, " +
+                "bind=$hookedBindNames, list=$hookedListNames, theme=$hookedThemeNames)"
+        )
     }
 
     private fun stripLegacyTabHostChrome(
@@ -990,6 +1183,9 @@ internal class BiliHomeBarHook(
         tabHost.viewTreeObserver.addOnPreDrawListener(
             ViewTreeObserver.OnPreDrawListener {
                 stripLegacyTabHostChrome(tabHost, pill, classLoader)
+                if (!pill.isUserDragging) {
+                    syncLegacySelection(tabHost, pill)
+                }
                 true
             }
         )
@@ -1108,12 +1304,35 @@ internal class BiliHomeBarHook(
         return 5
     }
 
-    private fun findLegacySelectedIndex(tabHost: View): Int {
+    private fun findLegacySelectedIndexOrNull(tabHost: View): Int? {
         val visible = findVisibleLegacyTabs(tabHost)
         for (i in visible.indices) {
             if (visible[i].isSelected) return i
         }
-        return 0
+        val getter = legacyGetCurrentItemMethod
+            ?: HostReflection.findMethodExact(tabHost.javaClass, "getCurrentItem")?.also {
+                legacyGetCurrentItemMethod = it
+            }
+        val rawIdx = getter?.let { runCatching { it.invoke(tabHost) as? Int }.getOrNull() }
+        if (rawIdx != null && rawIdx >= 0) {
+            val container = findLegacyTabContainer(tabHost)
+            if (container != null && rawIdx < container.childCount) {
+                val rawView = container.getChildAt(rawIdx)
+                val mapped = rawView?.let { visible.indexOf(it) } ?: -1
+                if (mapped >= 0) return mapped
+            }
+            if (rawIdx < visible.size) return rawIdx
+        }
+        return null
+    }
+
+    private fun findLegacySelectedIndex(tabHost: View): Int {
+        return findLegacySelectedIndexOrNull(tabHost) ?: 0
+    }
+
+    private fun syncLegacySelection(tabHost: View, pill: LiquidGlassPillLayout) {
+        val selected = findLegacySelectedIndexOrNull(tabHost) ?: return
+        pill.updateSelection(selected, findLegacyTabCount(tabHost))
     }
 
     private fun switchLegacyTabByIndex(
@@ -1152,13 +1371,22 @@ internal class BiliHomeBarHook(
 
     private fun invokeLegacyTabHostSelect(tabHost: View, rawIndex: Int): Boolean {
         return try {
-            val m = HostReflection.findMethodExact(
+            val m = legacySelectTabMethod ?: tabHost.javaClass.declaredMethods.firstOrNull {
+                TabHookMatchers.isLegacyProgrammaticSelectMethod(it)
+            }?.also {
+                it.isAccessible = true
+                legacySelectTabMethod = it
+            }
+            if (m != null) {
+                m.invoke(tabHost, rawIndex, true)
+                return true
+            }
+            val setCurrent = HostReflection.findMethodExact(
                 tabHost.javaClass,
-                "w",
-                Int::class.javaPrimitiveType!!,
-                Boolean::class.javaPrimitiveType!!
+                "setCurrentItem",
+                Int::class.javaPrimitiveType!!
             ) ?: return false
-            m.invoke(tabHost, rawIndex, true)
+            setCurrent.invoke(tabHost, rawIndex)
             true
         } catch (_: Throwable) {
             false
@@ -1614,9 +1842,9 @@ internal class BiliHomeBarHook(
         return null
     }
 
-    private fun deoptimizeSafe(method: Method?) {
-        if (method != null) {
-            runCatching { xposed.deoptimize(method) }
+    private fun deoptimizeSafe(executable: Executable?) {
+        if (executable != null) {
+            runCatching { xposed.deoptimize(executable) }
         }
     }
 }

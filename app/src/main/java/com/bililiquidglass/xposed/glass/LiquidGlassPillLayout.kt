@@ -16,6 +16,7 @@ import android.graphics.RenderEffect
 import android.graphics.RenderNode
 import android.graphics.Shader
 import android.os.Build
+import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -50,6 +51,10 @@ class LiquidGlassPillLayout(context: Context) : FrameLayout(context) {
         private set
 
     var onTabDragSelectedListener: ((Int) -> Unit)? = null
+    var onBarTapCompletedListener: (() -> Unit)? = null
+
+    val isUserDragging: Boolean
+        get() = isDraggingTabPill
 
     var isNightTheme: Boolean = false
         set(value) {
@@ -138,7 +143,11 @@ class LiquidGlassPillLayout(context: Context) : FrameLayout(context) {
     }
 
     fun updateSelection(selectedIndex: Int, tabCount: Int) {
-        indicatorView.updateTabs(selectedIndex, tabCount)
+        if (Looper.getMainLooper().isCurrentThread) {
+            indicatorView.updateTabs(selectedIndex, tabCount)
+        } else {
+            post { indicatorView.updateTabs(selectedIndex, tabCount) }
+        }
     }
 
     /**
@@ -276,7 +285,9 @@ class LiquidGlassPillLayout(context: Context) : FrameLayout(context) {
                     return true
                 }
                 indicatorView.resetPressState()
-                return super.dispatchTouchEvent(ev)
+                val handled = super.dispatchTouchEvent(ev)
+                onBarTapCompletedListener?.invoke()
+                return handled
             }
             MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_OUTSIDE -> {
                 removeCallbacks(dwellClickRunnable)
@@ -747,7 +758,7 @@ class LiquidGlassPillLayout(context: Context) : FrameLayout(context) {
 
         fun resetPressState() {
             targetPressed = 0f
-            if (pressProgress > 0.005f) {
+            if (pressProgress > 0.005f || abs(animatedSlot - targetSlotIndex) > 0.002f) {
                 scheduleAnim()
             } else {
                 pressProgress = 0f
@@ -809,24 +820,30 @@ class LiquidGlassPillLayout(context: Context) : FrameLayout(context) {
             val dt = ((now - lastFrameNanos) / 1_000_000_000f).coerceIn(0.001f, 0.032f)
             lastFrameNanos = now
 
-            // Critical-damped spring toward target tab slot (matching Kyant0 DampedDragAnimation stiffness/damping)
-            val stiffness = 280f
-            val damping = 30f
-            val displacement = animatedSlot - targetSlotIndex
-            val accel = -stiffness * displacement - damping * slotVelocity
-            slotVelocity += accel * dt
-            animatedSlot += slotVelocity * dt
+            val slotSettled: Boolean
+            if (isDraggingTabPill) {
+                // Keep finger position authoritative while actively dragging the pill.
+                slotSettled = true
+            } else {
+                // Critical-damped spring toward target tab slot (matching Kyant0 DampedDragAnimation stiffness/damping)
+                val stiffness = 280f
+                val damping = 30f
+                val displacement = animatedSlot - targetSlotIndex
+                val accel = -stiffness * displacement - damping * slotVelocity
+                slotVelocity += accel * dt
+                animatedSlot += slotVelocity * dt
+                slotSettled = abs(animatedSlot - targetSlotIndex) < 0.002f && abs(slotVelocity) < 0.01f
+                if (slotSettled) {
+                    animatedSlot = targetSlotIndex.toFloat()
+                    slotVelocity = 0f
+                }
+            }
 
             // Fast approach for press progress
             val pressStep = (targetPressed - pressProgress) * min(1f, dt * 16f)
             pressProgress = (pressProgress + pressStep).coerceIn(0f, 1f)
 
-            val slotSettled = abs(animatedSlot - targetSlotIndex) < 0.002f && abs(slotVelocity) < 0.01f
             val pressSettled = abs(pressProgress - targetPressed) < 0.005f
-            if (slotSettled) {
-                animatedSlot = targetSlotIndex.toFloat()
-                slotVelocity = 0f
-            }
             if (pressSettled) {
                 pressProgress = targetPressed
             }

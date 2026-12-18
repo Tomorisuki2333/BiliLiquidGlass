@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.tomorisuki2333.bililiquidglass"
         minSdk = 28
         targetSdk = 35
-        versionCode = 115
-        versionName = "1.0.15"
+        versionCode = 116
+        versionName = "1.0.16"
     }
 
     signingConfigs {
